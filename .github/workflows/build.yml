@@ -1,0 +1,97 @@
+name: Build dist branch
+
+on:
+    push:
+        branches: [master]
+    workflow_dispatch: # also allows a manual run from the Actions tab
+
+permissions:
+    contents: write # needed to push the dist branch
+
+concurrency:
+    group: build-dist # two quick pushes to master never race on dist
+    cancel-in-progress: false
+
+jobs:
+    build:
+        runs-on: ubuntu-latest
+        steps:
+            - name: Check out master, with all branches
+              uses: actions/checkout@v4
+              with:
+                  fetch-depth: 0 # also fetches origin/dist, so its history can be continued
+
+            - uses: actions/setup-node@v4
+              with:
+                  node-version: 20
+
+            - name: Install dependencies
+              run: npm install # its postinstall runs "subpkg install", which installs calc/'s own dependencies
+
+            - name: Build the calc library
+              working-directory: calc
+              run: npm run build # tsc into calc/dist, then the production.min.js bundle
+
+            - name: Assemble the package
+              run: |
+                  set -euo pipefail
+                  rm -rf /tmp/package && mkdir /tmp/package
+                  # Every file tracked on master, without node_modules or other local leftovers.
+                  git archive HEAD | tar -x -C /tmp/package
+                  rm -rf /tmp/package/.github # the dist branch needs no workflows
+                  cp -r calc/dist /tmp/package/calc/dist
+                  # Let git and npm/pnpm packing include calc/dist. Both files need it:
+                  # the root "dist/" pattern has no leading slash, so it matches calc/dist too.
+                  sed -i '/^dist\/\?$/d' /tmp/package/.gitignore /tmp/package/calc/.gitignore
+                  # Replace the private monorepo package.json with a package declaration.
+                  node -e '
+                    const fs = require("fs");
+                    const root = JSON.parse(fs.readFileSync("package.json", "utf8"));
+                    const calc = JSON.parse(fs.readFileSync("calc/package.json", "utf8"));
+                    const pkg = {
+                      name: "smogon-damage-calc",
+                      version: calc.version,
+                      description: calc.description,
+                      license: root.license,
+                      repository: "github:TendTo/damage-calc",
+                      main: "./calc/dist/index.js",
+                      types: "./calc/dist/index.d.ts",
+                      unpkg: "./calc/dist/production.min.js",
+                      exports: { ".": { types: "./calc/dist/index.d.ts", import: "./calc/dist/index.js", default: "./calc/dist/index.js" } },
+                    };
+                    fs.writeFileSync("/tmp/package/package.json", JSON.stringify(pkg, null, 2) + "\n");
+                  '
+
+            - name: Check what an install will get
+              working-directory: /tmp/package
+              run: |
+                  npm pack --dry-run --json --ignore-scripts > /tmp/pack.json
+                  node -e '
+                    const files = require("/tmp/pack.json")[0].files.map((f) => f.path);
+                    const required = ["calc/dist/index.js", "calc/dist/index.d.ts", "src/js/data/sets/champions.js"];
+                    const missing = required.filter((path) => !files.includes(path));
+                    if (missing.length) { console.error("Missing from the package:", missing); process.exit(1); }
+                    console.log(`Package has ${files.length} files, including ${required.join(", ")}`);
+                  '
+
+            - name: Commit to the dist branch
+              run: |
+                  set -euo pipefail
+                  git config user.name "github-actions[bot]"
+                  git config user.email "41898333+github-actions[bot]@users.noreply.github.com"
+                  if git ls-remote --exit-code --heads origin dist > /dev/null; then
+                    git worktree add --detach /tmp/dist origin/dist # continue the branch's history
+                  else
+                    git worktree add --detach /tmp/dist
+                    git -C /tmp/dist checkout --orphan dist # first run: start an empty branch
+                  fi
+                  cd /tmp/dist
+                  git rm -rfq --ignore-unmatch .
+                  cp -a /tmp/package/. .
+                  git add -A
+                  if git diff --cached --quiet; then
+                    echo "dist is already up to date"
+                    exit 0
+                  fi
+                  git commit -m "Build from master ${GITHUB_SHA::7}"
+                  git push origin HEAD:refs/heads/dist
