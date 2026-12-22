@@ -1,5 +1,13 @@
 {
-  "private": true,
+  "name": "smogon-damage-calc",
+  "version": "0.11.0",
+  "main": "./calc/dist/index.js",
+  "types": "./calc/dist/index.d.ts",
+  "exports": {
+    ".": {
+      "import": "./calc/dist/index.js"
+    }
+  },
   "homepage": "https://calc.pokemonshowdown.com/",
   "repository": "github:smogon/damage-calc",
   "license": "MIT",
